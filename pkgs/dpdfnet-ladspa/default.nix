@@ -9,20 +9,19 @@
   # The model the plugin loads when DPDFNET_MODEL is not set. The module
   # passes its `model` option here, so the generated config names the right
   # plugin file and the benchmark tests the model that runs.
-  defaultModel ? "dpdfnet8_48khz_hr",
+  defaultModel ? "dpdfnet2_48khz_hr",
 }:
 
-# dpdfnet_ladspa — DPDFNet speech enhancement as a mono LADSPA plugin, for a
-# PipeWire filter-chain (modules/nixos/services/voice-filter).
+# dpdfnet_ladspa — DPDFNet neural denoising and fused studio voice processing
+# as mono LADSPA plugins, for a PipeWire filter-chain.
 #
-# The plugin is ours (dpdfnet_ladspa.c: causal STFT, model call, overlap-add).
-# The model runs on Ceva's native C runtime (pkgs/dpdfnet-native) when the CPU has
-# AVX2 and FMA and the model is the quality one, and on ONNX Runtime otherwise.
-# The other building blocks are kissfft, ONNX Runtime and the LADSPA header, all
-# from nixpkgs. The model weights are Ceva's DPDFNet (Apache-2.0,
-# arXiv:2512.16420), pinned by revision and hash. The two 48 kHz "hr" models
-# are the ones that run on full-band audio; dpdfnet2 is the light one,
-# dpdfnet8 the quality one.
+# Exports `dpdfnet_mono` (bare denoiser) and `studiomic_voice` (fused denoiser,
+# adaptive silence bypass, STFT soft downward expander, sibilant-ratio dynamic
+# de-esser, fitted linear-phase studio EQ, speech-gated AGC, gentle 1.5:1
+# soft-knee compressor, and soft peak limiter). Both the light (dpdfnet2) and
+# quality (dpdfnet8) 48 kHz models run on Ceva's native W7A8 AVX2/AVX-VNNI C
+# runtime (pkgs/dpdfnet-native) when the CPU has AVX2 and FMA, falling back to
+# ONNX Runtime otherwise.
 
 let
   revision = "dd6818d00f50c836fed43a6243ebe49116de5964";
@@ -55,7 +54,7 @@ stdenv.mkDerivation {
 
   buildPhase = ''
     runHook preBuild
-    $CC -O2 -g -Wall -Wextra -std=gnu11 -shared -fPIC \
+    $CC -O3 -g -Wall -Wextra -std=gnu11 -shared -fPIC \
       -DDPDFNET_MODEL_PATH='"${models.${defaultModel}}"' \
       -DDPDFNET_WEIGHTS_PATH='"${dpdfnet-native}/share/dpdfnet/models/${defaultModel}/weights.f32"' \
       -DDPDFNET_NATIVE_ID=${toString nativeId} \

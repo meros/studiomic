@@ -27,22 +27,20 @@ gets the virtual one.
 
 ## The chain
 
-In signal order, with the reason for each position (also in `nix/chain.nix`):
+By default the whole voice chain runs inside a single fused LADSPA node (`studiomic_voice`
+in `pkgs/dpdfnet-ladspa/dpdfnet_ladspa.c`, wired by `nix/chain.nix`), sharing one causal STFT
+(`n_fft = 960`, `hop = 480`, 60 ms total latency) with zero extra FFTs and no external LSP
+Plugins overhead:
 
-| Node | Setting | Why here |
+| Stage | Setting | Why here |
 |---|---|---|
-| `dpdf` | DPDFNet, 48 kHz | First, on the raw signal. It scored lower when a high-pass came before it (DNSMOS 3.18 against 3.23 on keystrokes, 3.02 against 3.19 on chatter), and everything after it would lift the noise that is left. |
-| `hpf` | 80 Hz high-pass | Desk thumps and mains hum are below the voice. |
-| `eq1` to `eq6` | -2.5 dB low shelf 150 Hz, +3.5 dB at 500 Hz, +2.5 dB at 2 kHz, +4 dB at 3.5 kHz, +1.5 dB at 5.5 kHz, -3 dB high shelf 9 kHz | Fitted to a reference ("Tone against a reference" below). The first EQ came from a blind test on another recording. |
-| `gain` | LSP auto gain, -23 LUFS, at most +24 dB | Before the compressor, because the compressor's threshold means something only once the level is known. Pauses below -55 LUFS count as silence and are left alone. |
-| `deess` | LSP de-esser on 4.5 to 10 kHz | After the leveler: before it, the signal is too quiet to reach the threshold. |
-| `comp` | 3:1 RMS from -18 dB | Evens out loud and soft words. |
-| `limit`, `ceiling` | limiter -2 dB, clamp +-0.95 | The limiter let samples through when the level jumped; the clamp is the last guard. |
-
-The auto gain's fast ("short") path is off: it moved the gain 20 dB in 20 ms on a
-keystroke and pumped. Its controls have no default in the plugin, so a host picks
-one (PipeWire takes the middle of the range, another host takes 0, and 0 stops the
-gain from moving). The config sets all of them.
+| `dpdf` | DPDFNet (`dpdfnet2_48khz_hr` native W7A8 by default) + output-guided silence bypass | First, on the raw signal. Output-guided silence bypass skips the neural network after 350 ms of quiet room tone and wakes with a 20 ms pre-roll on speech or keystrokes. |
+| `expander` | STFT speech-relative soft downward expander (2.8:1 below -17.5 dB rel, -26 dB floor) | Cleans room-reverb decay tails and inter-word gaps (-56.4 vs -53.4 dBFS) without chopping sustained vowels. |
+| `deess` | STFT sibilant-ratio dynamic de-esser on 4.5–10.5 kHz (vs 300–3000 Hz body) | Tames true sibilants dynamically without crushing loud vowels (Round 1's level-triggered de-esser cut loud speech at 6.3 kHz by -8.9 dB). |
+| `eq` | STFT 80 Hz HPF + fitted 481-bin linear-phase studio curve | Cuts desk thumps/room boom (100–160 Hz), adds chest body (250–500 Hz) and vocal presence/sheen (1.25–6.3 kHz), and rolls off MEMS hiss above 10 kHz. Custom `eqBands` still override this with PipeWire biquads. |
+| `agc` | Speech-gated causal AGC -> `targetLufs`, capped at `maxGainDb` | Tracks only active speech frames (> -48 dBFS), with sample-wise linear gain ramping and zero pumping on pauses. |
+| `comp` | Gentle 1.5:1 soft-knee RMS compressor (-18 dB, 15 ms attack, 90 ms release) | Preserves natural studio dynamic range (19.9 dB, matching the reference) instead of squashing voice and lifting room tails (Round 1's 3:1 compressor squashed DR to 16.3 dB). |
+| `limit` | Smooth soft-knee peak limiter (-2.2 dBFS knee) + +-0.89 (-1.01 dBFS) ceiling | Keeps peaks strictly under -1 dBFS with zero clipping. |
 
 ## The plugin
 
@@ -225,6 +223,52 @@ default chain now needs 6.4 s of CPU for 60 s of audio, against 20.8 s for the o
 (light model on ONNX Runtime). The plugin checks the weights file against the SHA-256 in the
 model metadata before it uses it. On a CPU without AVX2 and FMA, or with a weights file that
 does not check out, it runs the light model on ONNX Runtime and says so in the log.
+
+## Round 2: fused C studio processor, clearer dynamics, and silence bypass
+
+Acoustic diagnostics on the 60 s laptop recording showed why Round 1's 13-node chain scored
+lower on normal speech than bare DPDFNet8 (DNSMOS OVR 3.03 against 3.16) and stayed 0.27
+below the offline Resemble Enhance reference (`facit48`, 3.35):
+
+1. **Over-compression lifted room tails:** Round 1's 3:1 broadband compressor squashed speech
+   dynamic range from 22.9 dB down to 16.3 dB (the reference is 19.9 dB), lifting inter-word
+   gaps by +5.5 dB (-53.4 against -58.9 dBFS for bare DPDFNet8, -63.7 dBFS for the reference)
+   and slowing post-syllable decay (-6.7/-15.1 dB at +20/+40 ms against -13.5/-24.8 dB).
+2. **Level-triggered de-essing crushed loud vowels:** at 6.3 kHz, loud frames dropped -8.9 dB
+   under the reference while normal voiced speech stayed +4.6 dB too bright.
+3. **13 separate PipeWire/LSP nodes and `dpdfnet8` ran continuously during silence:** `dpdfnet2`
+   on the native W7A8 runtime runs 2.2–2.4× faster per active frame than `dpdfnet8` and scored
+   equal or slightly higher DNSMOS on the recording (3.15 against 3.13); its only Round 1
+   drawback (-78 dBFS pauses) disappears once paired with the soft downward expander and
+   output-guided silence bypass.
+
+Round 2 fuses the entire voice chain into one LADSPA plugin (`studiomic_voice`, sharing the
+existing STFT with zero extra FFTs and 60 ms latency instead of 65 ms), vectorizes the five
+256-wide decoder GRUs in `dpdfnet-native` with AVX2 `sigmoid8`/`tanh8` (removing 3,840 scalar
+`libm` calls per hop, max diff < 1.5e-5), compiles the hot native graph units with
+`-mavx2 -mfma`, defaults to `dpdfnet2_48khz_hr` native, and adds output-guided adaptive
+silence bypass (skips neural inference after 350 ms of quiet room tone and wakes with a 20 ms
+pre-roll on speech or keystrokes).
+
+Measured head-to-head on the same 60 s recording and on a 60 s realistic call mix (30 % speech,
+70 % room tone), loaded host, quantum 1024 (21.3 ms):
+
+| Variant | 60 s reading CPU | 60 s call CPU (30/70) | p50 / p99 block | tone error | gap / pause | DR | DNSMOS SIG / BAK / OVR |
+|---|---|---|---|---|---|---|---|
+| Round 1 (13 nodes, `dpdfnet8`) | 13.27 s | 11.92 s (19.9 % core) | 18.4 % / 41.0 % | 1.21 dB | -53.4 / -83.8 dB | 16.3 dB | 3.42 / 4.04 / 3.08 |
+| **Round 2 (`studiomic_voice`, `dpdfnet2`, bypass)** | **4.65 s** | **2.72 s (4.5 % core)** | **0.2 % / 28.2 %** | **0.88 dB** | **-56.4 / -85.1 dB** | **19.9 dB** | **3.51 / 4.15 / 3.24** |
+| Round 2 (`studiomic_voice`, `dpdfnet8`, bypass) | 9.37 s | — | 15.2 % / 48.9 % | 0.90 dB | -55.1 / -93.0 dB | 18.9 dB | 3.48 / 4.15 / 3.20 |
+| Offline reference (`facit48`, 401 s CPU) | 401 s | — | offline | 0.00 dB | -63.7 / -89.3 dB | 19.9 dB | 3.59 / 4.19 / 3.35 |
+
+What was also ablated in Round 2 and did not help:
+- **Single-channel online RLS-WPE dereverberation (4 taps, 20 ms delay):** cancelled periodic
+  voice pitch itself (DNSMOS OVR dropped from 3.13 to 2.65).
+- **Bin-wise spectral late-reverb subtraction and ERB decay-only dereverb:** trimmed sustained
+  vowels and lowered `SIG` (3.48 down to 3.21 / 3.44); the broadband speech-relative soft
+  expander cleaned tails and gaps while *raising* both `SIG` (+0.01) and `BAK` (+0.05).
+- **Inter-harmonic spectral valley sharpening and subtle harmonic warmth/exciter:** neutral to
+  slightly negative on DNSMOS (-0.01 to 0.00), so kept out of the default chain to keep it
+  clean and artifact-free.
 
 ## Bugs the tests found
 

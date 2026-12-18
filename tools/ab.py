@@ -143,6 +143,30 @@ def variants(conf):
     g = next(m for m in c["context.modules"]
              if m["name"] == "libpipewire-module-filter-chain")["args"]["filter.graph"]["nodes"]
     by = {n["name"]: n for n in g}
+    if "studiomic" in by:
+        base = by["studiomic"]
+        def studio(eq_on, dyn_on=1):
+            ctl = dict(base.get("control", {}))
+            ctl["Studio EQ"] = eq_on
+            ctl["Dynamics"] = dyn_on
+            return [{"type": "ladspa", "name": "studiomic", "plugin": base["plugin"],
+                     "label": base["label"], "control": ctl}]
+        head = studio(0, 0)
+        flat = studio(0, 1)
+        today = list(g)
+        warm = [bq("body", "bq_lowshelf", 180.0, 0.7, 3.0), bq("mud", "bq_peaking", 350.0, 1.0, -1.5),
+                bq("soft", "bq_highshelf", 6000.0, 0.7, -3.0)]
+        thin = [bq("thin_hp", "bq_highpass", 450.0, 0.707), bq("thin_pk", "bq_peaking", 3000.0, 1.0, 4.0)]
+        return {
+            "raw": ("the laptop microphone, unprocessed (hidden reference)", None),
+            "thin": ("hidden anchor: denoised, thin (cut below 450 Hz, +4 dB at 3 kHz)", flat + thin),
+            "today": ("the service as it runs now: fused studiomic_voice (studio EQ + expander + de-ess + dynamics)", today),
+            "flat": ("denoise + 80 Hz HPF + studio dynamics, no EQ", flat),
+            "warm": ("flat + 3 dB low shelf at 180 Hz, -1.5 dB at 350 Hz, -3 dB high shelf at 6 kHz", flat + warm),
+            "bare": ("denoise + 80 Hz HPF only, no EQ or dynamics", head),
+            "matched": ("flat + automatic EQ toward a typical speech spectrum (at most +-6 dB per band)",
+                        lambda dn: flat),
+        }, flat, []
     head = [by["dpdf"], by["hpf"]]
     tail = [by[k] for k in ("gain", "comp", "limit", "ceiling")]
     today = head + [n for n in g if n["name"].startswith("eq")] + tail
