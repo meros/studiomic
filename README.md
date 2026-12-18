@@ -39,8 +39,8 @@ After a rebuild, "Studiomic" is the default microphone. Nothing else to set.
                    │                                                   │
                    └────────────── the chosen one ─────────────────────┤
                                                                        ▼
-   capture ▶ DPDFNet ▶ high-pass ▶ EQ ▶ auto gain ▶ de-ess ▶ comp ▶ limiter ▶ clamp ▶ "Studiomic"
-             (own LADSPA plugin)         └──────── LSP Plugins (LADSPA) ────────┘     (Audio/Source)
+   capture ▶ studiomic_voice (DPDFNet + bypass + expander + de-ess + studio EQ + AGC + comp + limiter) ▶ "Studiomic"
+                        (single fused C LADSPA plugin, 60 ms latency)                                     (Audio/Source)
 ```
 
 The filter runs as its own PipeWire client process (a user service), not inside
@@ -85,10 +85,11 @@ Every option is in [docs/options.md](docs/options.md). The ones people change:
 
 | Option | Default | What it does |
 |---|---|---|
-| `model` | `dpdfnet2_48khz_hr` | `dpdfnet8_48khz_hr` is the quality model: within 0.05 DNSMOS, 2.1 times the CPU on ONNX Runtime, and too slow for the real-time thread there (docs/design.md) |
+| `model` | `dpdfnet2_48khz_hr` | Both `dpdfnet2_48khz_hr` (default, 2.2–2.4× faster per frame) and `dpdfnet8_48khz_hr` run on Ceva's native W7A8 AVX2/AVX-VNNI C engine (docs/design.md) |
 | `attenuationLimitDb` | `100` | the most the denoiser may remove; lower mixes the original back in |
-| `targetLufs` | `-23` | speech loudness after the auto gain |
-| `eq`, `dynamics` | `true` | the EQ (`eqBands`, fitted to a reference), and auto gain + de-esser + compressor + limiter |
+| `targetLufs` | `-23` | speech loudness after the speech-gated auto gain |
+| `eq`, `dynamics` | `true` | fused 481-bin linear-phase studio EQ (or custom `eqBands`), plus speech-relative expander, sibilant-ratio de-esser, speech-gated AGC, 1.5:1 studio compressor, and soft peak limiter |
+| `silenceBypass` | `true` | skip neural inference during quiet room tone after a 350 ms hangover, waking with a 20 ms pre-roll on speech or keystrokes |
 | `autoSelect.enable` | `true` | measured microphone choice; off leaves the default source to WirePlumber |
 | `autoSelect.onDemand` | `true` | open no microphone until an application reads the voice filter; a Bluetooth headset then stays in music quality outside calls |
 | `makeDefault` | `true` | make Studiomic the default microphone when the service starts |

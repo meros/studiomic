@@ -214,7 +214,10 @@ string
 
 
 
-Auto gain, de-esser, compressor and limiter after the denoiser\.
+Fused studio dynamics inside ` studiomic_voice `: speech-relative soft
+downward expander (cleans room decay and inter-word gaps), sibilant-ratio
+dynamic de-esser, speech-gated auto gain, gentle 1\.5:1 soft-knee
+compressor, and soft peak limiter under -1 dBFS\.
 
 
 
@@ -256,10 +259,11 @@ true
 
 
 
-The EQ bands, applied in order when ` eq ` is on\. The default is fitted, third-octave
-band by band, to an offline reference that a listener rated best (docs/design\.md)\.
-It was fitted on one voice and one microphone, so a close microphone that already
-has proximity bass may want a smaller cut at 150 Hz\.
+Optional custom biquad EQ bands applied when ` eq ` is on\. When left empty
+(the default), ` studiomic_voice ` uses its built-in 481-bin linear-phase
+studio EQ curve fitted third-octave band by band to the offline reference
+(docs/design\.md)\. Setting a non-empty list replaces the built-in curve with
+these PipeWire biquad filters\.
 
 
 
@@ -271,44 +275,7 @@ list of (submodule)
 *Default:*
 
 ```nix
-[
-  {
-    freq = 150.0;
-    gain = -2.5;
-    q = 0.7;
-    type = "lowshelf";
-  }
-  {
-    freq = 500.0;
-    gain = 3.5;
-    q = 1.0;
-    type = "peaking";
-  }
-  {
-    freq = 2000.0;
-    gain = 2.5;
-    q = 1.0;
-    type = "peaking";
-  }
-  {
-    freq = 3500.0;
-    gain = 4.0;
-    q = 1.0;
-    type = "peaking";
-  }
-  {
-    freq = 5500.0;
-    gain = 1.5;
-    q = 1.0;
-    type = "peaking";
-  }
-  {
-    freq = 9000.0;
-    gain = -3.0;
-    q = 0.7;
-    type = "highshelf";
-  }
-]
+[ ]
 ```
 
 
@@ -414,16 +381,12 @@ integer or floating point number between 0 and 60 (both inclusive)
 
 
 
-DPDFNet model\. The light one scored within 0\.05 DNSMOS of the quality one
-on the keyboard, fan and chatter test\. On ONNX Runtime the quality one costs
-2\.1 times the CPU (31\.8 s against 14\.8 s per 60 s of audio, Lunar Lake laptop,
-one core)\. That is 53 % of a core on average, and single calls take longer than
-the 10 ms hop in about 1 call in 20 (thread CPU time, quantum 480), so it can
-overrun inside the real-time thread\. The light model never did (maximum 84 %
-of the budget)\. The quality model therefore runs on Ceva’s native engine (about a
-fifth of that CPU), which needs AVX2 and FMA\. Without them, or when the weights
-file does not check out, the plugin runs the light model instead and says so in
-the PipeWire client’s log\.
+DPDFNet model\. Both ` dpdfnet2_48khz_hr ` (light, default) and ` dpdfnet8_48khz_hr `
+(quality) run on Ceva’s native W7A8 AVX2/AVX-VNNI C runtime when AVX2 and FMA
+are present and the weights SHA-256 matches, falling back to ONNX Runtime
+otherwise\. On the project’s 60 s recording, ` dpdfnet2_48khz_hr ` runs 2\.2 to
+2\.4 times faster per active frame than ` dpdfnet8_48khz_hr ` while matching or
+beating it on DNSMOS once paired with the fused studio post-processor\.
 
 
 
@@ -435,7 +398,7 @@ one of “dpdfnet2_48khz_hr”, “dpdfnet8_48khz_hr”
 *Default:*
 
 ```nix
-"dpdfnet8_48khz_hr"
+"dpdfnet2_48khz_hr"
 ```
 
 
@@ -501,6 +464,29 @@ package
 
 ```nix
 studiomic.packages.${system}.studiomic-select
+```
+
+
+
+## services\.studiomic\.silenceBypass
+
+
+
+Skip neural inference during quiet room tone after a 350 ms hangover,
+waking with a 30 ms pre-roll on speech or keystroke transients\. Cuts call
+CPU use drastically while keeping pauses silent and onsets intact\.
+
+
+
+*Type:*
+boolean
+
+
+
+*Default:*
+
+```nix
+true
 ```
 
 

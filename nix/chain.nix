@@ -2,7 +2,6 @@
   lib,
   writeText,
   dpdfnet-ladspa,
-  lsp-plugins,
   cfg,
 }:
 
@@ -11,39 +10,24 @@
 # process); tools/pw-run runs the same file against a live PipeWire to test it,
 # and tools/chain_host.py runs it offline. PipeWire reads JSON as config.
 #
-# The chain, in signal order, and why each step sits where it does:
+# By default the whole chain runs inside one fused LADSPA node (`studiomic_voice`
+# in dpdfnet_ladspa.so), sharing a single causal STFT (n_fft=960, hop=480, 60 ms
+# total latency) with zero extra FFTs, zero PipeWire inter-node copies, and no
+# LSP Plugins overhead:
 #
-#   dpdf      DPDFNet: removes keystrokes, fans, chatter. First, on the raw
-#             signal: it scored lower when a high-pass came before it (DNSMOS
-#             OVR 3.18 against 3.23 on the keyboard clip, 3.02 against 3.19 on
-#             the chatter clip), and everything after it (EQ gain, auto gain)
-#             would lift the noise that is still there.
-#   hpf       80 Hz high-pass: desk thumps and mains hum are below the voice.
-#   eq1 .. eqN
-#             The EQ (option eqBands). The default is fitted to a reference:
-#             the chain's output was matched, third-octave band by band, to an
-#             offline DPDFNet8 + Resemble Enhance rendering that a listener rated
-#             best (docs/design.md, "Tone against a reference"). It cuts the
-#             low end (-2.5 dB shelf at 150 Hz), lifts the presence (+3.5 dB at
-#             500 Hz, +2.5 dB at 2 kHz, +4 dB at 3.5 kHz, +1.5 dB at 5.5 kHz) and
-#             trims the air (-3 dB shelf at 9 kHz). The earlier EQ (+3 dB shelf
-#             at 180 Hz, -1.5 dB at 350 Hz, -3 dB shelf at 6 kHz) came from a
-#             blind test on another recording and scored 3.4 dB RMS away from
-#             the reference where this one scores 1.2 dB.
-#   gain      LSP auto gain: moves the level of speech toward targetLufs and
-#             leaves pauses alone (anything under -55 LUFS counts as silence),
-#             so a quiet mic and a loud mic end up at the same level. It comes
-#             before the compressor, because the compressor's threshold means
-#             something only once the level is known.
-#   deess     LSP de-esser on 4.5 to 10 kHz, after the leveler so that the
-#             signal reaches its threshold.
-#   comp      3:1 RMS compressor from -18 dB: evens out loud and soft words.
-#   limit     Limiter at -2 dB: a laugh or a cough cannot clip.
-#   ceiling   Hard clamp at +-0.95, the last guard.
+#   1. DPDFNet (native W7A8 AVX2/AVX-VNNI) + output-guided adaptive silence bypass
+#   2. STFT speech-relative soft downward expander (cleans room decay & gaps)
+#   3. STFT sibilant-ratio dynamic de-esser (4.5-10.5 kHz, leaves vowels intact)
+#   4. STFT 80 Hz high-pass + fitted 481-bin linear-phase studio EQ curve
+#   5. Speech-gated causal AGC -> targetLufs, capped at maxGainDb
+#   6. Gentle 1.5:1 soft-knee RMS studio compressor (-18 dB, preserves natural DR)
+#   7. Soft peak limiter (-2.2 dBFS knee) + +-0.89 (-1.01 dBFS) ceiling
+#
+# If the user supplies custom `eqBands`, the built-in studio EQ curve is turned
+# off and the custom PipeWire biquad nodes are appended with a final clamp.
 
 let
-  lsp = "${lsp-plugins}/lib/ladspa/lsp-plugins-ladspa.so";
-  lspLabel = name: "http://lsp-plug.in/plugins/ladspa/${name}";
+  useCustomEq = cfg.eq && cfg.eqBands != [ ];
   bq = name: label: freq: q: gain: {
     type = "builtin";
     inherit name label;
@@ -57,99 +41,34 @@ let
   nodes = [
     {
       type = "ladspa";
-      name = "dpdf";
+      name = "studiomic";
       plugin = "${dpdfnet-ladspa}/lib/ladspa/dpdfnet_ladspa.so";
-      label = "dpdfnet_mono";
-      control."Attenuation limit (dB)" = cfg.attenuationLimitDb;
+      label = "studiomic_voice";
+      control = {
+        "Attenuation limit (dB)" = cfg.attenuationLimitDb;
+        "Target loudness (LUFS)" = cfg.targetLufs;
+        "Max gain (dB)" = cfg.maxGainDb;
+        "Studio EQ" = if (cfg.eq && !useCustomEq) then 1 else 0;
+        "Dynamics" = if cfg.dynamics then 1 else 0;
+        "Silence bypass" = if cfg.silenceBypass then 1 else 0;
+      };
     }
-    (bq "hpf" "bq_highpass" 80.0 0.707 null)
   ]
-  ++ lib.optionals cfg.eq (
-    lib.imap1 (i: b: bq "eq${toString i}" "bq_${b.type}" b.freq b.q b.gain) cfg.eqBands
-  )
-  ++ lib.optionals cfg.dynamics [
-    {
-      type = "ladspa";
-      name = "gain";
-      plugin = lsp;
-      label = lspLabel "autogain_mono";
-      control = {
-        "Desired loudness level (LUFS)" = cfg.targetLufs;
-        "The level of silence (LUFS)" = -55.0;
-        "Enable maximum amplification gain limitation" = 1;
-        "The maximum amplification gain (dB)" = cfg.maxGainDb;
-        # These have no default in the plugin, so a host picks one: PipeWire
-        # takes the middle of the range, another host takes 0, and 0 means "do
-        # not move the gain". Set every one, so the result does not depend on
-        # the host. Only the slow (long) path moves the gain; the fast (short)
-        # path jumped 20 dB inside 20 ms on a keystroke and pumped.
-        "Level drift (dB)" = 12.0;
-        "Long gain grow amount" = 6;
-        "Long gain fall amount" = 6;
-        "Short gain grow amount" = 0;
-        "Short gain fall amount" = 0;
-        "Long gain grow time (ms)" = 316.0;
-        "Long gain fall time (ms)" = 316.0;
-        "Short gain grow time (ms)" = 22.0;
-        "Short gain fall time (ms)" = 8.9;
-      };
-    }
-    {
-      type = "ladspa";
-      name = "deess";
-      plugin = lsp;
-      label = lspLabel "deesser_mono";
-      control = {
-        # Only the 4.5 to 10 kHz band listens, and the sibilants it hears are
-        # compressed 4:1 above -30 dB. After the leveler on purpose: before it
-        # the signal is too quiet to reach the threshold.
-        "High-pass filter frequency (Hz)" = 4500.0;
-        "Low-pass filter frequency (Hz)" = 10000.0;
-        "Threshold (G)" = 0.03;
-        "Ratio" = 4.0;
-        # No default in the plugin: PipeWire takes the middle of 0 to 3, which
-        # is not a whole number. 1 is what the blind test heard.
-        "Enable frequency split" = 1;
-      };
-    }
-    {
-      type = "ladspa";
-      name = "comp";
-      plugin = lsp;
-      label = lspLabel "compressor_mono";
-      control = {
-        "Compression mode" = 0; # downward
-        "Sidechain mode" = 1; # RMS
-        "Attack threshold (G)" = 0.126; # -18 dB, 2 dB above the speech level
-        "Attack time (ms)" = 8.0;
-        "Release time (ms)" = 140.0;
-        "Ratio" = 3.0;
-        "Knee (G)" = 0.5;
-        "Makeup gain (G)" = 1.0;
-      };
-    }
-    {
-      type = "ladspa";
-      name = "limit";
-      plugin = lsp;
-      label = lspLabel "limiter_mono";
-      control."Threshold (G)" = 0.794; # -2 dB
-    }
-    # Last, a hard ceiling. The limiter lets a few samples through when the
-    # level jumps; this makes sure nothing reaches full scale.
-    {
-      type = "builtin";
-      name = "ceiling";
-      label = "clamp";
-      control = {
-        Min = -0.95;
-        Max = 0.95;
-      };
-    }
-  ];
+  ++ lib.optionals useCustomEq (
+    (lib.imap1 (i: b: bq "eq${toString i}" "bq_${b.type}" b.freq b.q b.gain) cfg.eqBands)
+    ++ [
+      {
+        type = "builtin";
+        name = "ceiling";
+        label = "clamp";
+        control = {
+          Min = -0.89;
+          Max = 0.89;
+        };
+      }
+    ]
+  );
 
-  # Ports differ between the builtin filters (In/Out) and the LADSPA plugins
-  # (Input/Output), so each node names its own.
   portIn = n: if n.type == "builtin" then "In" else "Input";
   portOut = n: if n.type == "builtin" then "Out" else "Output";
   links = lib.zipListsWith (a: b: {
@@ -195,8 +114,8 @@ let
             # With the selector on, it links the best microphone to this input
             # itself, and WirePlumber must not also link the default source.
             "node.autoconnect" = !cfg.autoSelect.enable;
-            # The model needs about 3 ms of CPU per 10 ms of audio in the
-            # real-time thread, so ask for 1024 samples (21 ms) per cycle.
+            # Ask for 1024 samples (21.3 ms) per cycle so even wake-up hops sit
+            # far below the real-time budget.
             "node.latency" = "1024/48000";
           };
           "playback.props" = {
